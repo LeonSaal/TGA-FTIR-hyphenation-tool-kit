@@ -105,8 +105,10 @@ def plots(
 
         # scale
         orig_units = y.pint.units
-        if y_axis == "rel":
+        if y_axis == "rel" and plot == "TG":
             y = y / ref_mass * 100
+        elif y_axis == "rel":
+            y = y / ref_mass
         elif y_axis == "rel_mol" and plot == "EGA":
             y = y / sample.linreg["slope"][gas] / ref_mass
 
