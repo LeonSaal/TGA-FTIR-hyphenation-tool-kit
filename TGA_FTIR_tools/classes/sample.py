@@ -461,7 +461,10 @@ class Sample:
             logger.warning("Option unavailable without calibration.")
             return
 
-        if not isinstance(ax, plt.Axes) or (plot in ["EGA_to_DTG", "calibration", "fit", "results"]):
+        if plot == "EGA_to_DTG":
+            return FTIR_to_DTG(self, save=save, save_dir=save_dir, **kwargs)
+
+        if not isinstance(ax, plt.Axes) or (plot in ["calibration", "fit", "results"]):
             fig, ax = plt.subplots()
 
         match plot:
@@ -521,9 +524,6 @@ class Sample:
                     self.mass_step(plot=False)
                     kwargs["steps"] = self.step_data().sample_temp.astype(np.float64)
                 plot_mass_steps(self,ax,**kwargs)
-
-            case "EGA_to_DTG":
-                FTIR_to_DTG(self, save=save, **kwargs)
 
             case "fit":
                 if self.results["fit"] == {}:

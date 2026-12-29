@@ -1,5 +1,5 @@
 import copy
-import os
+from pathlib import Path
 from turtle import color
 
 import matplotlib.pyplot as plt
@@ -10,7 +10,7 @@ import scipy as sp
 import pint
 from itertools import cycle
 
-from ..config import MERGE_CELLS, PATHS, SAVGOL, SEP, UNITS
+from ..config import MERGE_CELLS, PATHS, SEP, UNITS
 from .utils import get_label, make_title, ylim_auto
 
 import logging
@@ -289,8 +289,10 @@ def FTIR_to_DTG(
     y_axis=None,
     xlim=[None, None],
     title=True,
+    ylim=None,
+    save_dir=None,
 ):
-    "reconstructing DTG from calibrated IR data"
+    """Reconstruct DTG from IR data calibrated at the same sampling interval."""
     gases_temp = set(gases)
 
     # catching possible input errors
@@ -324,82 +326,85 @@ def FTIR_to_DTG(
             logger.error("None of supplied gases was found in IR data and calibrated.")
             return
 
-    # setup IR data and calculating DTG
     gases = gases_temp
-    data = pd.merge(
-        sample.tga, sample.ega.drop("sample_mass", errors="ignore", axis=1), how="left", on=["time", "sample_temp"]
-    ).dropna()
-    DTG = data.dtg
-    # -sp.signal.savgol_filter(
-    #     data["sample_mass"].pint.to("mg").to_numpy(dtype=np.float64), 13, 3, deriv=1
-    # )
+    if not gases:
+        logger.error("No calibrated gases found in IR data.")
+        return
 
-    x = data[x_axis]
-    y = np.zeros((len(gases), len(sample.ega)))
-    out = pd.DataFrame()
-    out["time"] = data["time"]
-    out["sample_temp"] = data["sample_temp"]
-    cumul = np.zeros(len(sample.ega))
+    # The two views share their index. Only drop rows missing a plotted channel.
+    tga = sample.tga
+    data = pd.concat([tga[["time", "sample_temp", "dtg"]], sample.ega[gases]], axis=1).dropna()
+    if len(data) < 2:
+        logger.error("Not enough data to reconstruct DTG.")
+        return
 
-    # calibrating IR data
+    # integrate_peaks uses sample indices. Convert each reading's share of the
+    # calibrated mass to a rate with the same interval as Sample.post_init_tga.
+    interval = tga.time.diff().median()
+    if not np.isfinite(interval.magnitude) or interval.magnitude <= 0:
+        logger.error("A positive sampling interval is required to reconstruct DTG.")
+        return
+
+    dtg = data.dtg.pint.to(UNITS["dtg"])
+    time = data.time.pint.to(UNITS["time"])
+    temperature = data.sample_temp.pint.to(UNITS["sample_temp"])
+    rates = np.zeros((len(gases), len(data)))
     for i, gas in enumerate(gases):
-        tot_area = sample.ega[gas].sum().magnitude
-        tot_mass = (
-            (tot_area - sample.linreg["intercept"][gas])
+        signal = data[gas].pint.magnitude.to_numpy(dtype=float)
+        area = sp.integrate.simpson(signal)
+        if area == 0:
+            continue
+        mass = (
+            (area - sample.linreg["intercept"][gas])
             / sample.linreg["slope"][gas]
-            * sample.linreg["molmass"].pint.to("mg/mol")[gas]
+            * sample.linreg["molmass"][gas]
         )
-        y[i][:] = sample.ega[gas] / tot_area * tot_mass
-        out[gas] = y[i][:]
-        cumul += y[i][:]
+        rates[i] = signal / area * (mass / interval).to(dtg.pint.units).magnitude
 
-    # setup figure
     fig = plt.figure(constrained_layout=True)
     gs = fig.add_gridspec(8, 1)
     stack = fig.add_subplot(gs[:-1, 0])
-
-    if title == True:
+    error = fig.add_subplot(gs[-1, 0], sharex=stack)
+    if title is True:
         stack.set_title(make_title(sample))
 
-    error = fig.add_subplot(gs[-1, 0], sharex=stack)
+    x = {"time": time, "sample_temp": temperature}[x_axis]
+    stack.stackplot(x.pint.magnitude, rates, labels=[get_label(gas) for gas in gases])
+    stack.plot(x.pint.magnitude, dtg.pint.magnitude, label=get_label("dtg"))
+    stack.set_ylabel(f"{get_label('dtg')} {SEP} {dtg.pint.units}")
+    stack.tick_params(labelbottom=False)
+    stack.set_xlim(xlim)
+    if ylim is not None:
+        stack.set_ylim(ylim)
 
-    stack.set_xlabel(f"{get_label(x_axis.lower())} {SEP} ${UNITS.get(x_axis.lower(), '?')}$")
-    error.set_xlabel(f"{get_label(x_axis.lower())} {SEP} ${UNITS.get(x_axis.lower(), '?')}$")
-
-    # actual plotting
     if x_axis == "time":
-        x = x.pint.to(UNITS.get("time", "min"))
         temp = stack.twinx()
-        temp.plot(x, data["sample_temp"], ls="dashed", color="black", label="T")
-        temp.set_ylabel(f"{get_label('sample_temp')} {SEP} ${UNITS.get('sample_temp', '?')}$")
-        if legend:
-            temp.legend()
-
-    stack.stackplot(x, y, labels=[get_label(gas) for gas in gases])
-    stack.plot(x, DTG, label=get_label("dtg"))
-    stack.set_ylabel(
-        f"{get_label('dtg')}, {', '.join([get_label(gas) for gas in gases])} {SEP} ${UNITS.get('sample_mass', '?')}\\,{UNITS.get('time', '?')}^{{-1}}$"
-    )
+        temp.plot(
+            x.pint.magnitude, temperature.pint.magnitude,
+            ls="dashed", color="black", label=get_label("sample_temp"),
+        )
+        temp.set_ylabel(f"{get_label('sample_temp')} {SEP} {temperature.pint.units}")
 
     if legend:
-        stack.legend(
-                loc="center left",
-                bbox_to_anchor=(1, 0.5),
-                frameon=False
-            )
+        fig.legend(loc="outside right center", frameon=False)
 
-    # plot error of reconstruction
-    error.plot(x, DTG.pint.magnitude - cumul)
-    error.hlines(0, min(x), max(x), ls="dashed")
-    error.set_ylabel(f"$\\Delta$ {get_label('dtg')}")
-    stack.set_xlim(xlim)
+    error.plot(x.pint.magnitude, dtg.pint.magnitude - rates.sum(axis=0))
+    error.axhline(0, ls="dashed")
+    error.set_ylabel(rf"$\Delta$ {SEP} {dtg.pint.units}")
+    error.set_xlabel(f"{get_label(x_axis)} {SEP} {x.pint.units}")
 
     if save:
-        path_plot_irdtg = PATHS["plots"] / "IRDTG"
-        if not path_plot_irdtg.exists():
-            path_plot_irdtg.mkdir()
-        fig.savefig(path_plot_irdtg / f"{sample.name}_IRDTG.png")
-        out["dtg"] = DTG
-        out.to_excel(
-            PATHS["output"] / f"{sample.name}_IRDTG.xlsx", merge_cells=MERGE_CELLS
-        )
+        plot_dir = Path(save_dir) if save_dir else PATHS["plots"] / "IRDTG"
+        output_dir = Path(save_dir) if save_dir else PATHS["output"]
+        plot_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        fig.savefig(plot_dir / f"{sample.name}_IRDTG.png")
+        out = pd.DataFrame({
+            "time": time.pint.magnitude,
+            "sample_temp": temperature.pint.magnitude,
+        })
+        out[gases] = rates.T
+        out["dtg"] = dtg.pint.magnitude
+        out.to_excel(output_dir / f"{sample.name}_IRDTG.xlsx", merge_cells=MERGE_CELLS)
+
+    return stack
